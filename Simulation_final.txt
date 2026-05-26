@@ -1,0 +1,355 @@
+# =============================================================================
+# PARALLEL Simulation Code 
+# Manuscript: "Systematic Undercoverage in Bootstrap Confidence Intervals
+#              for Xi Correlation Coefficient: A Simulation Study"
+# =============================================================================
+library(MASS)
+library(XICOR)
+library(boot)
+library(dplyr)
+library(foreach)
+library(doParallel)
+library(doRNG)
+# =============================================================================
+# SECTION 0 – Helper functions
+# =============================================================================
+safe_pearson <- function(x, y) {
+  if (length(x) < 3) return(NA_real_)
+  sx <- sd(x, na.rm = TRUE)
+  sy <- sd(y, na.rm = TRUE)
+  if (is.na(sx) || is.na(sy) || sx == 0 || sy == 0) return(NA_real_)
+  suppressWarnings(cor(x, y, method = "pearson", use = "pairwise.complete.obs"))
+}
+safe_xicor <- function(x, y) {
+  if (length(x) < 3) return(NA_real_)
+  result <- tryCatch(
+    suppressWarnings(xicor(x, y, ties = TRUE)),
+    error = function(e) NA_real_
+  )
+  if (is.null(result) || length(result) == 0) return(NA_real_)
+  as.numeric(result)
+}
+# =============================================================================
+# SECTION 1 – Data generation
+# =============================================================================
+ 
+generate_data <- function(n, rho_copula, dist_type) {
+  Sigma <- matrix(c(1, rho_copula, rho_copula, 1), 2, 2)
+  Z     <- MASS::mvrnorm(n, mu = c(0, 0), Sigma = Sigma)
+ 
+  if (dist_type == "normal") {
+    X <- Z[, 1]; Y <- Z[, 2]
+  } else if (dist_type == "lognormal") {
+    X <- exp(Z[, 1]); Y <- exp(Z[, 2])
+  } else if (dist_type == "uniform") {
+    X <- pnorm(Z[, 1]); Y <- pnorm(Z[, 2])
+  } else if (dist_type == "t3") {
+    U <- pnorm(Z)
+    X <- qt(U[, 1], df = 3)
+    Y <- qt(U[, 2], df = 3)
+  }
+  data.frame(X = X, Y = Y)
+}
+ 
+# =============================================================================
+# SECTION 2 – Population reference values
+# =============================================================================
+ 
+compute_population_targets <- function(dist_list, rho_list,
+                                       N_ref = 500000, seed_ref = 42) {
+  cat("\n--- Computing population reference values (N_ref =", N_ref, ") ---\n")
+  set.seed(seed_ref)
+ 
+  targets <- expand.grid(
+    Distribution = dist_list,
+    Rho_copula   = rho_list,
+    stringsAsFactors = FALSE
+  )
+  targets$true_pearson <- NA_real_
+  targets$true_xi      <- NA_real_
+ 
+  for (i in seq_len(nrow(targets))) {
+    dist <- targets$Distribution[i]
+    rho  <- targets$Rho_copula[i]
+    ref  <- generate_data(N_ref, rho, dist)
+    targets$true_pearson[i] <- safe_pearson(ref$X, ref$Y)
+    targets$true_xi[i]      <- safe_xicor(ref$X, ref$Y)
+    cat(sprintf("  %-10s  rho_copula=%4.2f  =>  true_pearson=%7.4f,  true_xi=%7.4f\n",
+                dist, rho, targets$true_pearson[i], targets$true_xi[i]))
+  }
+  targets
+}
+# =============================================================================
+# SECTION 3 – Bootstrap confidence interval
+# =============================================================================
+ 
+stat_pearson <- function(data, idx) safe_pearson(data$X[idx], data$Y[idx])
+stat_xicor   <- function(data, idx) safe_xicor(data$X[idx],  data$Y[idx])
+ 
+run_bootstrap_ci <- function(data, B, true_pearson, true_xi) {
+ 
+  # --- Pearson bootstrap ---
+  boot_p <- boot(data, stat_pearson, R = B)
+  t0_p   <- boot_p$t0[1]
+ 
+  ci_p_perc <- tryCatch(
+    boot.ci(boot_p, type = "perc", conf = 0.95, index = 1)$percent[4:5],
+    error = function(e) c(NA_real_, NA_real_)
+  )
+ 
+  bca_p_raw <- tryCatch(
+    boot.ci(boot_p, type = "bca", conf = 0.95, index = 1)$bca[4:5],
+    error = function(e) c(NA_real_, NA_real_)
+  )
+  bca_p_failed <- as.integer(any(is.na(bca_p_raw)))
+ 
+  # --- XICOR bootstrap ---
+  boot_x <- boot(data, stat_xicor, R = B)
+  t0_x   <- boot_x$t0[1]
+ 
+  ci_x_perc <- tryCatch(
+    boot.ci(boot_x, type = "perc", conf = 0.95, index = 1)$percent[4:5],
+    error = function(e) c(NA_real_, NA_real_)
+  )
+ 
+  bca_x_raw <- tryCatch(
+    boot.ci(boot_x, type = "bca", conf = 0.95, index = 1)$bca[4:5],
+    error = function(e) c(NA_real_, NA_real_)
+  )
+  bca_x_failed <- as.integer(any(is.na(bca_x_raw)))
+ 
+  # --- Metrik hesaplama ---
+  # Percentile: başarısız -> NA
+  perc_metrics <- function(ci, true_val, t0) {
+    if (any(is.na(ci))) return(list(cov = NA_real_, wid = NA_real_, bias = NA_real_))
+    list(
+      cov  = as.numeric(true_val >= ci[1] & true_val <= ci[2]),
+      wid  = ci[2] - ci[1],
+      bias = if (!is.na(t0)) abs(t0 - true_val) else NA_real_
+    )
+  }
+ 
+  # BCa: başarısız -> coverage = 0 (konservatif, hakem isteği)
+  bca_metrics <- function(ci, true_val, t0) {
+    bias <- if (!is.na(t0)) abs(t0 - true_val) else NA_real_
+    if (any(is.na(ci))) return(list(cov = 0L, wid = NA_real_, bias = bias))
+    list(
+      cov  = as.numeric(true_val >= ci[1] & true_val <= ci[2]),
+      wid  = ci[2] - ci[1],
+      bias = bias
+    )
+  }
+ 
+  pp <- perc_metrics(ci_p_perc, true_pearson, t0_p)
+  pb <- bca_metrics(bca_p_raw,  true_pearson, t0_p)
+  xp <- perc_metrics(ci_x_perc, true_xi,      t0_x)
+  xb <- bca_metrics(bca_x_raw,  true_xi,      t0_x)
+ 
+  data.frame(
+    P_Perc_Coverage = pp$cov,  P_Perc_Width = pp$wid,  P_Perc_Bias = pp$bias,
+    P_BCa_Coverage  = pb$cov,  P_BCa_Width  = pb$wid,  P_BCa_Bias  = pb$bias,
+    P_BCa_Failed    = bca_p_failed,
+    X_Perc_Coverage = xp$cov,  X_Perc_Width = xp$wid,  X_Perc_Bias = xp$bias,
+    X_BCa_Coverage  = xb$cov,  X_BCa_Width  = xb$wid,  X_BCa_Bias  = xb$bias,
+    X_BCa_Failed    = bca_x_failed
+  )
+}
+ 
+# =============================================================================
+# SECTION 4 – Parameters
+# =============================================================================
+ 
+dist_list <- c("normal", "lognormal", "uniform", "t3")
+rho_list  <- c(0.10, 0.30, 0.50, 0.80)
+n_list    <- c(10, 30, 100, 1000)
+B_boot <- 1000   
+n_sim  <- 1000 
+SEED   <- 2025
+ 
+# =============================================================================
+# SECTION 5 – Parallel simulation loop
+# =============================================================================
+ 
+pop_targets <- compute_population_targets(
+  dist_list, rho_list, N_ref = 500000, seed_ref = 42
+)
+ 
+write.csv(pop_targets, "population_targets.csv", row.names = FALSE)
+cat("\nPopulation targets saved -> population_targets.csv\n\n")
+print(pop_targets)
+ 
+# =============================================================================
+# SECTION 6 – Parallel simulation loop
+# =============================================================================
+scenario_grid <- expand.grid(
+  dist_type  = dist_list,
+  rho_copula = rho_list,
+  n          = n_list,
+  stringsAsFactors = FALSE
+)
+cat(sprintf("\nTotal scenarios: %d\n", nrow(scenario_grid)))
+cat(sprintf("Monte Carlo repetitions per scenario: %d\n", n_sim))
+cat(sprintf("Bootstrap repetitions (B): %d\n", B_boot))
+cat(sprintf("Parallel core: 10\n\n"))
+# Paralel backend
+cl <- makeCluster(10)
+registerDoParallel(cl)
+# Paralel döngü
+results_list <- foreach(
+  sc = seq_len(nrow(scenario_grid)),
+  .packages      = c("MASS", "XICOR", "boot"),
+  .export        = c(
+    "safe_pearson", "safe_xicor",
+    "generate_data",
+    "stat_pearson", "stat_xicor",
+    "run_bootstrap_ci",
+    "pop_targets",
+    "B_boot", "n_sim",
+    "scenario_grid"
+  ),
+  .options.RNG   = SEED,
+  .errorhandling = "pass"
+) %dorng% {
+ 
+  dist_type  <- scenario_grid$dist_type[sc]
+  rho_copula <- scenario_grid$rho_copula[sc]
+  n          <- scenario_grid$n[sc]
+  # Popülasyon hedeflerini al
+  idx_t        <- which(pop_targets$Distribution == dist_type &
+                        pop_targets$Rho_copula   == rho_copula)
+  true_pearson <- pop_targets$true_pearson[idx_t]
+  true_xi      <- pop_targets$true_xi[idx_t]
+ 
+  # n_sim Monte Carlo replications sequentially within scenario
+  sc_results <- vector("list", n_sim)
+ 
+  for (sim in seq_len(n_sim)) {
+    dat     <- generate_data(n, rho_copula, dist_type)
+    metrics <- run_bootstrap_ci(dat, B_boot, true_pearson, true_xi)
+ 
+    sc_results[[sim]] <- cbind(
+      data.frame(
+        Distribution = dist_type,
+        Rho_copula   = rho_copula,
+        True_Pearson = true_pearson,
+        True_Xi      = true_xi,
+        N            = n,
+        Sim          = sim
+      ),
+      metrics
+    )
+  }
+ 
+  do.call(rbind, sc_results)
+}
+ 
+stopCluster(cl)
+registerDoSEQ()
+ 
+results_full <- do.call(rbind, results_list)
+ 
+cat(sprintf("\nTotal rows: %d  (expected: %d)\n",
+            nrow(results_full),
+            nrow(scenario_grid) * n_sim))
+ 
+write.csv(results_full, "simulation_raw_results.csv", row.names = FALSE)
+cat("Scenario-level raw results saved -> simulation_raw_results.csv\n")
+ 
+# =============================================================================
+# SECTION 7 – Summary results
+# =============================================================================
+ 
+mc_se <- function(p, n) sqrt(p * (1 - p) / n)
+ 
+summary_results <- results_full %>%
+  group_by(Distribution, Rho_copula, True_Pearson, True_Xi, N) %>%
+  summarise(
+    # Pearson – Percentile
+    Pearson_Perc_Coverage    = mean(P_Perc_Coverage, na.rm = TRUE),
+    Pearson_Perc_Coverage_SE = mc_se(
+      mean(P_Perc_Coverage, na.rm = TRUE),
+      sum(!is.na(P_Perc_Coverage))
+    ),
+    Pearson_Perc_MeanCIWidth = mean(P_Perc_Width, na.rm = TRUE),
+    Pearson_Perc_MeanBias    = mean(P_Perc_Bias,  na.rm = TRUE),
+ 
+    # Pearson – BCa
+    Pearson_BCa_Coverage     = mean(P_BCa_Coverage, na.rm = TRUE),
+    Pearson_BCa_Coverage_SE  = mc_se(
+      mean(P_BCa_Coverage, na.rm = TRUE),
+      sum(!is.na(P_BCa_Coverage))
+    ),
+    Pearson_BCa_MeanCIWidth  = mean(P_BCa_Width,  na.rm = TRUE),
+    Pearson_BCa_MeanBias     = mean(P_BCa_Bias,   na.rm = TRUE),
+    Pearson_BCa_FailCount    = sum(P_BCa_Failed,   na.rm = TRUE),
+    Pearson_BCa_FailRate     = mean(P_BCa_Failed,  na.rm = TRUE),
+ 
+    # XICOR – Percentile
+    XICOR_Perc_Coverage      = mean(X_Perc_Coverage, na.rm = TRUE),
+    XICOR_Perc_Coverage_SE   = mc_se(
+      mean(X_Perc_Coverage, na.rm = TRUE),
+      sum(!is.na(X_Perc_Coverage))
+    ),
+    XICOR_Perc_MeanCIWidth   = mean(X_Perc_Width, na.rm = TRUE),
+    XICOR_Perc_MeanBias      = mean(X_Perc_Bias,  na.rm = TRUE),
+ 
+    # XICOR – BCa
+    XICOR_BCa_Coverage       = mean(X_BCa_Coverage, na.rm = TRUE),
+    XICOR_BCa_Coverage_SE    = mc_se(
+      mean(X_BCa_Coverage, na.rm = TRUE),
+      sum(!is.na(X_BCa_Coverage))
+    ),
+    XICOR_BCa_MeanCIWidth    = mean(X_BCa_Width,  na.rm = TRUE),
+    XICOR_BCa_MeanBias       = mean(X_BCa_Bias,   na.rm = TRUE),
+    XICOR_BCa_FailCount      = sum(X_BCa_Failed,   na.rm = TRUE),
+    XICOR_BCa_FailRate       = mean(X_BCa_Failed,  na.rm = TRUE),
+ 
+    n_valid = n(),
+    .groups = "drop"
+  )
+ 
+write.csv(summary_results, "simulation_summary_results.csv", row.names = FALSE)
+cat("\nSummary results saved -> simulation_summary_results.csv\n\n")
+print(summary_results)
+ 
+# =============================================================================
+# SECTION 8 – BCa Failure Report
+# =============================================================================
+ 
+bca_failure_report <- summary_results %>%
+  select(Distribution, Rho_copula, N,
+         Pearson_BCa_FailCount, Pearson_BCa_FailRate,
+         XICOR_BCa_FailCount,   XICOR_BCa_FailRate) %>%
+  filter(XICOR_BCa_FailCount > 0 | Pearson_BCa_FailCount > 0)
+ 
+cat("\n=== BCa Failure Report ===\n")
+if (nrow(bca_failure_report) == 0) {
+  cat("No BCa failures detected across any scenario.\n")
+} else {
+  print(bca_failure_report)
+  write.csv(bca_failure_report, "bca_failure_report.csv", row.names = FALSE)
+  cat("BCa failure report saved -> bca_failure_report.csv\n")
+}
+ 
+# =============================================================================
+# SECTION 9 – Reproducibility Record
+# =============================================================================
+ 
+sink("session_info.txt")
+cat("=== Reproducibility Record ===\n\n")
+cat("Manuscript: Systematic Undercoverage in Bootstrap CIs for Xi Correlation\n\n")
+cat("Main simulation seed:          ", SEED, "\n")
+cat("Population reference seed:       42\n")
+cat("Population reference N:     500000\n")
+cat("Bootstrap replications (B): ", B_boot, "\n")
+cat("Monte Carlo replications:   ", n_sim, "\n")
+cat("Distributions:              ", paste(dist_list,  collapse = ", "), "\n")
+cat("Copula rho levels:          ", paste(rho_list,   collapse = ", "), "\n")
+cat("Sample sizes (n):           ", paste(n_list,     collapse = ", "), "\n")
+cat("Parallel cores:               10\n")
+cat("m-out-of-n bootstrap:         Not included (computational constraints)\n\n")
+sessionInfo()
+sink()
+ 
+cat("\nSession info saved -> session_info.txt\n")
+cat("\n=== Simulation complete ===\n")
